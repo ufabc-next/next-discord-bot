@@ -1,49 +1,89 @@
-import discord
-from discord import app_commands
-from discord.ext import commands
+import json
 import os
 import requests
-from dotenv import load_dotenv
+from nacl.signing import VerifyKey
+from nacl.exceptions import BadSignatureError
 
-load_dotenv()
-TOKEN = os.getenv("TOKEN")
+PUBLIC_KEY = os.getenv("DISCORD_PUBLIC_KEY")
 API_URL = os.getenv("API_URL")
 
-class MeuBot(commands.Bot):
-    def __init__(self):
-        intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents)
+GUILD_ID = "1219845424169353276"
+ROLE_ID = "1235047378327703562"
+BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 
-    async def setup_hook(self):
-        self.tree.add_command(enviar_ra)
-        await self.tree.sync(guild=discord.Object(id=1219845424169353276))
+DISCORD_API = "https://discord.com/api/v10"
 
-bot = MeuBot()
 
-@app_commands.command(name="enviar_ra", description="Verficar RA no Next")
-@app_commands.describe(ra="Número do RA (registro do aluno)")
-async def enviar_ra(interaction: discord.Interaction, ra: str):
-    await interaction.response.defer(thinking=True, ephemeral=True)
+def lambda_handler(event, context):
+    headers = event.get("headers", {})
+    raw_body = event.get("body", "")
+
+    # 🔐 Validação obrigatória do Discord
     try:
-        resposta = requests.get(API_URL+ra)
-        if resposta.status_code == 200:
-            dados = resposta.json()
-            if dados.get("active") == True and dados.get("confirmed") == True:
-                cargo = interaction.guild.get_role(1235047378327703562)
-                membro = interaction.user
-                await membro.add_roles(cargo)
-                resultado = resposta.json().get("mensagem", "✅ RA verificado com sucesso e cargo atribuído!")
-            else:
-                resultado = "❌ RA não está ativo ou confirmado no Next."
+        verify_discord_signature(headers, raw_body)
+    except Exception:
+        return {"statusCode": 401}
+
+    body = json.loads(raw_body)
+
+    # 🔁 Ping
+    if body["type"] == 1:
+        return json_response({"type": 1})
+
+    # Slash command
+    if body["type"] == 2 and body["data"]["name"] == "enviar_ra":
+        ra = body["data"]["options"][0]["value"]
+        user_id = body["member"]["user"]["id"]
+
+        r = requests.get(f"{API_URL}{ra}", timeout=2)
+
+        if r.status_code != 200:
+            return interaction("❌ Erro ao validar o RA.")
+
+        dados = r.json()
+
+        if dados.get("active") and dados.get("confirmed"):
+            add_role(user_id)
+            return interaction("✅ RA verificado com sucesso!")
         else:
-            resultado = f"❌ Erro ao enviar RA, porfavor verifique o número: {ra}"
-    except Exception as e:
-        resultado = f"❌ Erro de conexão com a API: {str(e)}"
+            return interaction("❌ RA não está ativo ou confirmado.")
 
-    await interaction.followup.send(content=resultado, ephemeral=True)
+    return {"statusCode": 400}
 
-@bot.event
-async def on_ready():
-    print(f"🤖 Bot logado como {bot.user}")
 
-bot.run(TOKEN)
+def verify_discord_signature(headers, body):
+    signature = headers.get("x-signature-ed25519")
+    timestamp = headers.get("x-signature-timestamp")
+
+    if not signature or not timestamp:
+        raise Exception("Missing signature")
+
+    verify_key = VerifyKey(bytes.fromhex(PUBLIC_KEY))
+    verify_key.verify(
+        f"{timestamp}{body}".encode(),
+        bytes.fromhex(signature)
+    )
+
+
+def add_role(user_id):
+    url = f"{DISCORD_API}/guilds/{GUILD_ID}/members/{user_id}/roles/{ROLE_ID}"
+    headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+    requests.put(url, headers=headers)
+
+
+def json_response(body):
+    return {
+        "statusCode": 200,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps(body)
+    }
+
+
+def interaction(message):
+    return json_response({
+        "type": 4,
+        "data": {
+            "content": message,
+            "flags": 64
+        }
+    })
